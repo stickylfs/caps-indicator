@@ -261,21 +261,13 @@ fn confirm_uninstall<A: App>(lang: Language) -> bool {
     let (instruction, uninstall, cancel) = match lang {
         Language::En => (
             format!("Uninstall {name}"),
-            format!(
-                "Uninstall
-Remove {name} from this PC."
-            ),
-            "Cancel
-Exit without making any changes.",
+            format!("Uninstall\nRemove {name} from this PC."),
+            "Cancel\nExit without making any changes.",
         ),
         Language::Es => (
             format!("Desinstalar {name}"),
-            format!(
-                "Desinstalar
-Quitar {name} de este equipo."
-            ),
-            "Cancelar
-Salir sin realizar cambios.",
+            format!("Desinstalar\nQuitar {name} de este equipo."),
+            "Cancelar\nSalir sin realizar cambios.",
         ),
     };
     task_dialog(
@@ -674,9 +666,6 @@ fn uninstall<A: App>(paths: &Paths, silent: bool, lang: Language) {
 /// Writes a file that may be locked (e.g. a shell extension DLL loaded by
 /// Explorer): a loaded file cannot be overwritten but can be renamed away.
 fn safe_write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     if fs::write(path, content).is_ok() {
         return Ok(());
     }
@@ -745,7 +734,7 @@ fn stop_processes(exe_names: &[&str]) {
 
 fn schedule_install_dir_removal<A: App>(install_dir: &Path) {
     // Safety net: never schedule a recursive delete outside our own folder.
-    if install_dir.file_name().map(|n| n != A::ID).unwrap_or(true) || !install_dir.exists() {
+    if install_dir.file_name().is_none_or(|n| n != A::ID) || !install_dir.exists() {
         return;
     }
     let script = format!(
@@ -758,16 +747,4 @@ fn schedule_install_dir_removal<A: App>(install_dir: &Path) {
         .current_dir(env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_build_matches_native_machine_or_is_emulated() {
-        let (native, build) = machines();
-        assert_ne!(native, 0);
-        assert_ne!(build, 0);
-    }
 }

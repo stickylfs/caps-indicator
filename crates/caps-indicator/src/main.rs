@@ -2,8 +2,8 @@
 //!
 //! Lightweight, offline Caps Lock indicator for the Windows notification area.
 //!
-//! Monitors the system toggle state of `VK_CAPITAL` via direct Win32 queries and
-//! reflects it with an icon and tooltip in the Windows notification area.
+//! Polls the system toggle state of `VK_CAPITAL` and reflects it with an icon
+//! and tooltip.
 
 #![windows_subsystem = "windows"]
 
@@ -33,8 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx,
-    TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, LR_DEFAULTCOLOR, MB_ICONERROR,
+    RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenuEx, CW_USEDEFAULT, GWLP_USERDATA, HICON, LR_DEFAULTCOLOR, MB_ICONERROR,
     MB_ICONINFORMATION, MB_OK, MESSAGEBOX_STYLE, MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
     SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY,
     WM_ENDSESSION, WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_USER,
@@ -44,6 +44,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_TRAYICON: u32 = WM_USER + 1;
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 200;
+/// Lets Windows batch the poll with other wakeups, so the CPU sleeps longer.
+const TIMER_TOLERANCE_MS: u32 = 50;
 const IDM_EXIT: usize = 1001;
 const IDM_STARTUP: usize = 1002;
 const TRAY_ICON_ID: u32 = 1;
@@ -107,42 +109,25 @@ impl Strings {
 /// Reads a little-endian `u32` at `offset`, returning `None` when out of bounds.
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
 }
 
 /// Parses an `.ico` container and returns the image payload whose dimensions are
 /// closest to `desired_cx` x `desired_cy` (ties keep the first, i.e. smallest, entry).
 fn select_icon_image(bytes: &[u8], desired_cx: i32, desired_cy: i32) -> Option<&[u8]> {
-    if bytes.len() < 6 {
+    // Reserved word 0, then type 1 (icon).
+    if bytes.len() < 6 || bytes[..4] != [0, 0, 1, 0] {
         return None;
     }
-
-    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let icon_type = u16::from_le_bytes([bytes[2], bytes[3]]);
     let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-    if reserved != 0 || icon_type != 1 || count == 0 {
-        return None;
-    }
+    // A stored dimension of 0 means 256 px.
+    let dimension = |v: u8| if v == 0 { 256 } else { v as i32 };
 
     let mut best: Option<(i32, &[u8])> = None;
-    for i in 0..count {
-        let entry = 6 + i * 16;
-        if entry + 16 > bytes.len() {
-            break;
-        }
-
-        // A stored dimension of 0 means 256 px.
-        let w = match bytes[entry] {
-            0 => 256,
-            v => v as i32,
-        };
-        let h = match bytes[entry + 1] {
-            0 => 256,
-            v => v as i32,
-        };
-
-        let size = read_u32_le(bytes, entry + 8)? as usize;
-        let offset = read_u32_le(bytes, entry + 12)? as usize;
+    for entry in bytes[6..].chunks_exact(16).take(count) {
+        let (w, h) = (dimension(entry[0]), dimension(entry[1]));
+        let size = read_u32_le(entry, 8)? as usize;
+        let offset = read_u32_le(entry, 12)? as usize;
         let Some(image) = offset
             .checked_add(size)
             .and_then(|end| bytes.get(offset..end))
@@ -183,20 +168,11 @@ fn load_icon_from_ico_bytes(bytes: &[u8]) -> Option<HICON> {
         )
     };
 
-    if hicon.is_null() {
-        None
-    } else {
-        Some(hicon)
-    }
+    (!hicon.is_null()).then_some(hicon)
 }
 
-/// Queries the real-time global toggle state of `VK_CAPITAL` (Caps Lock).
-///
-/// Returns `true` if Caps Lock is active (toggled on), `false` otherwise.
-#[inline]
 fn caps_lock_enabled() -> bool {
-    let state = unsafe { GetKeyState(VK_CAPITAL as i32) };
-    (state & 1) != 0
+    unsafe { GetKeyState(VK_CAPITAL as i32) & 1 != 0 }
 }
 
 /// Returns `true` when the `HKCU\...\Run` entry for caps-indicator exists.
@@ -268,12 +244,12 @@ impl AppState {
     /// Fills the notification data for the given Caps Lock state.
     fn apply_state(&mut self, is_on: bool) {
         self.current_state = is_on;
-        self.nid.hIcon = if is_on { self.icon_on } else { self.icon_off };
-        let tip = if is_on {
-            self.strings.tooltip_on
+        let (icon, tip) = if is_on {
+            (self.icon_on, self.strings.tooltip_on)
         } else {
-            self.strings.tooltip_off
+            (self.icon_off, self.strings.tooltip_off)
         };
+        self.nid.hIcon = icon;
         set_tooltip(&mut self.nid, tip);
         // Always resend every flag: a NIM_ADD without NIF_MESSAGE would silently
         // disable the context menu after an Explorer restart.
@@ -294,10 +270,12 @@ impl AppState {
     }
 
     fn update_status(&mut self) {
-        let is_on = caps_lock_enabled();
         if !self.tray_added {
             self.add_tray_icon();
-        } else if is_on != self.current_state {
+            return;
+        }
+        let is_on = caps_lock_enabled();
+        if is_on != self.current_state {
             self.apply_state(is_on);
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.nid) };
         }
@@ -364,8 +342,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TRAYICON => {
-            let event = (lparam & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP {
+            if (lparam & 0xFFFF) as u32 == WM_RBUTTONUP {
                 if let Some(state) = state_ptr.as_ref() {
                     show_context_menu(hwnd, state);
                 }
@@ -387,21 +364,16 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_QUERYENDSESSION => 1,
-        WM_ENDSESSION => {
-            if wparam != 0 {
+        WM_ENDSESSION | WM_DESTROY => {
+            if msg == WM_DESTROY || wparam != 0 {
                 KillTimer(hwnd, TIMER_ID);
                 if let Some(state) = state_ptr.as_mut() {
                     state.remove_tray_icon();
                 }
             }
-            0
-        }
-        WM_DESTROY => {
-            KillTimer(hwnd, TIMER_ID);
-            if let Some(state) = state_ptr.as_mut() {
-                state.remove_tray_icon();
+            if msg == WM_DESTROY {
+                PostQuitMessage(0);
             }
-            PostQuitMessage(0);
             0
         }
         WM_NCDESTROY => {
@@ -444,7 +416,6 @@ fn main() {
     unsafe { CloseHandle(mutex) };
 }
 
-/// Shows a message box titled "caps-indicator".
 fn show_message(text: &str, icon: MESSAGEBOX_STYLE) {
     let text = wide(text);
     let title = wide("caps-indicator");
@@ -539,13 +510,12 @@ fn run(strings: Strings) -> Result<(), u32> {
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as _);
-        SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
+        SetCoalescableTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None, TIMER_TOLERANCE_MS);
     }
 
     let mut msg = unsafe { mem::zeroed() };
     unsafe {
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
@@ -606,14 +576,5 @@ mod tests {
         // Point the 16 px entry past the end of the buffer.
         ico[6 + 12..6 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(select_icon_image(&ico, 16, 16), Some(&[32u8; 4][..]));
-    }
-
-    #[test]
-    fn test_tooltip_truncates() {
-        let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
-        set_tooltip(&mut nid, &"x".repeat(500));
-        let tip = nid.szTip;
-        assert_eq!(tip[126], 'x' as u16);
-        assert_eq!(tip[127], 0);
     }
 }

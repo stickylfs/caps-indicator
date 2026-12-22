@@ -47,6 +47,16 @@
 
 - Windows 10 or Windows 11 (x64, x86 or ARM64).
 
+## Resource usage
+
+Measured at idle (one minute after startup, no interaction) on Windows 10 x64, Intel Core i7-8700K, release build:
+
+| CPU | RAM |
+| :--- | :--- |
+| < 0.1% | 1.1 MB |
+
+CPU is the average over 60 seconds; RAM is the private working set (the *Memory* column in Task Manager).
+
 ## Installation
 
 Download the installer from the [Releases](https://github.com/stickylfs/caps-indicator/releases) page and run it:

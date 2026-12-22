@@ -3,6 +3,12 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-22
+
+### Changed
+- The Caps Lock check lets Windows group its timer with other wake-ups, for lower power use at idle.
+- Smaller, simpler code in the app and the installer.
+
 ## [1.0.0] - 2026-10-14
 
 First public release.
